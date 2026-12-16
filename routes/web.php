@@ -160,7 +160,9 @@ Route::middleware(['web', 'auth'])->get('/plugin/MikroTik/topology', function (R
     $virtualPositions = $groupId
         ? DB::table('mikrotik_topology_virtual_positions')
             ->where('group_id', $groupId)
-            ->get(['virtual_id', 'label', 'x', 'y'])
+            ->orderBy('created_at')
+            ->orderBy('id')
+            ->get(['virtual_id', 'label', 'x', 'y', 'created_at'])
             ->keyBy('virtual_id')
         : collect();
 
@@ -190,6 +192,69 @@ Route::middleware(['web', 'auth'])->get('/plugin/MikroTik/topology', function (R
             ->pluck('connection_key')
             ->all()
         : [];
+
+    // Resolve physical topology consistently for initial and live rendering.
+    $resolver = new \LibreNMS\Plugins\MikroTik\Topology\TopologyResolver();
+
+    $preferredParents = [];
+    $savedVirtualIds = [];
+
+    foreach ($virtualPositions as $position) {
+        $parts = explode(':', $position->virtual_id, 3);
+
+        if (count($parts) !== 3 || $parts[0] !== 'virtual') {
+            continue;
+        }
+
+        $endpoint = $resolver::endpoint(
+            (int) $parts[1],
+            $parts[2]
+        );
+
+        if ($endpoint !== null && !isset($savedVirtualIds[$endpoint])) {
+            $preferredParents[] = $endpoint;
+            $savedVirtualIds[$endpoint] = $position->virtual_id;
+        }
+    }
+
+    $hiddenKeys = array_fill_keys($hiddenConnectionKeys, true);
+
+    // Preserve compatibility with previously hidden LLDP records.
+    foreach ($connections as $connection) {
+        if (isset($hiddenKeys[$connection->connection_key])) {
+            $physicalKey = $resolver::physicalConnectionKey(
+                (array) $connection
+            );
+
+            if ($physicalKey !== null) {
+                $hiddenKeys[$physicalKey] = true;
+            }
+        }
+    }
+
+    $visibleConnections = $connections->reject(
+        function ($connection) use ($resolver, $hiddenKeys) {
+            $physicalKey = $resolver::physicalConnectionKey(
+                (array) $connection
+            );
+
+            return isset($hiddenKeys[$connection->connection_key])
+                || ($physicalKey !== null &&
+                    isset($hiddenKeys[$physicalKey]));
+        }
+    )->values();
+
+    $resolvedTopology = $resolver->resolve(
+        $visibleConnections,
+        $preferredParents
+    );
+
+    foreach ($resolvedTopology['segments'] as &$segment) {
+        $segment['virtual_id'] =
+            $savedVirtualIds[$segment['parent']]
+            ?? ('virtual:' . $segment['parent']);
+    }
+    unset($segment);
 
     // Port speed and operational status for topology link styling.
     $portStates = $deviceIds
@@ -314,6 +379,9 @@ Route::middleware(['web', 'auth'])->get('/plugin/MikroTik/topology', function (R
         return response()->json([
             'devices' => $devices,
             'connections' => $connections,
+            'resolvedTopology' => $resolvedTopology,
+            'hiddenConnectionKeys' => $hiddenConnectionKeys,
+            'virtualPositions' => $virtualPositions,
             'portStates' => $portStates,
             'deviceSvgs' => $deviceSvgs,
             'refreshEnabled' => ($refreshSettings['topology_refresh_enabled'] ?? '1') === '1',
@@ -327,7 +395,7 @@ Route::middleware(['web', 'auth'])->get('/plugin/MikroTik/topology', function (R
     return view('MikroTik::topology', compact(
         'groups', 'groupId', 'groupName', 'devices', 'positions',
         'virtualPositions', 'connections', 'mapOptions', 'deviceSvgs',
-        'portStates', 'hiddenConnectionKeys'
+        'portStates', 'hiddenConnectionKeys', 'resolvedTopology'
     ));
 })->name('mikrotik.topology');
 
@@ -355,13 +423,29 @@ Route::middleware(['web', 'auth'])->post('/plugin/MikroTik/topology/connections/
                     ->where('device_group_id', $data['group_id']);
             });
         })
-        ->first(['id']);
+        ->first([
+            'id',
+            'local_device_id',
+            'local_interface',
+            'remote_device_id',
+            'remote_interface',
+        ]);
 
     abort_unless($connection, 404);
 
-    DB::table('mikrotik_connections')
-        ->where('id', $connection->id)
-        ->delete();
+    $physicalKey =
+        \LibreNMS\Plugins\MikroTik\Topology\TopologyResolver::physicalConnectionKey(
+            (array) $connection
+        );
+
+    abort_unless($physicalKey !== null, 422);
+
+    DB::table('mikrotik_hidden_connections')->insertOrIgnore([
+        'group_id' => $data['group_id'],
+        'connection_key' => $physicalKey,
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
 
     return response()->json(['success' => true]);
 })->name('mikrotik.topology.connections.delete');

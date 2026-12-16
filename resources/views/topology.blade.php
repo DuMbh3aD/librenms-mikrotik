@@ -122,142 +122,193 @@ document.addEventListener('DOMContentLoaded', function () {
         return {color: '#f97316', width: 4};
     }
 
-    // Group LLDP neighbors by the local physical port.
-    const groupsByPort = new Map();
+    // MikroTik_RESOLVED_TOPOLOGY_V2
+    const resolvedTopology = @json($resolvedTopology);
 
-    connections.forEach(c => {
-        const key = c.local_device_id + ':' + c.local_interface;
-        if (!groupsByPort.has(key)) groupsByPort.set(key, []);
-        groupsByPort.get(key).push(c);
-    });
-
-    const virtualNodes = [];
     const virtualEdges = [];
-    const hiddenConnections = new Set();
-    const assignedDevices = new Set();
+    const physicalLinks = [];
+    const normalEdges = [];
+    const edges = new vis.DataSet();
 
-    // Consider ports with at least three distinct neighbors first.
-    const candidates = [...groupsByPort.entries()]
-        .filter(([key, links]) =>
-            new Set(links.map(c => Number(c.remote_device_id))).size >= 3
-        )
-        .sort((a, b) => b[1].length - a[1].length);
+    function parseEndpoint(endpoint) {
+        const separator = endpoint.indexOf(':');
 
-    candidates.forEach(([key, links]) => {
-        const parentId = Number(links[0].local_device_id);
-        const children = [...new Set(links.map(c => Number(c.remote_device_id)))]
-            .filter(id => id !== parentId && !assignedDevices.has(id));
+        return {
+            deviceId: Number(endpoint.slice(0, separator)),
+            port: endpoint.slice(separator + 1)
+        };
+    }
 
-        if (children.length < 3) return;
+    function applyResolvedTopology(topology, savedPositions, liveNetwork = null) {
+        if (!topology ||
+            !Array.isArray(topology.segments) ||
+            !Array.isArray(topology.direct) ||
+            !Array.isArray(topology.conflicts)) {
+            throw new Error('Invalid resolved topology');
+        }
 
-        const childSet = new Set(children);
-        const mutualLinks = connections.filter(c =>
-            childSet.has(Number(c.local_device_id)) &&
-            childSet.has(Number(c.remote_device_id))
+        const desiredVirtualIds = new Set();
+        const usedLabels = new Set(
+            Object.values(savedPositions || {})
+                .map(position => position.label)
+                .filter(Boolean)
         );
 
-        // Require evidence that the candidate devices see one another.
-        if (mutualLinks.length < 2) return;
-
-        const parent = nodes.get(parentId);
-        if (!parent) return;
-
-        // Stable ID derived from the parent device and local port.
-        const virtualId = 'virtual:' + key;
-        const savedVirtual = virtualPositions[virtualId];
         const labelBase = String(groupName || 'Network')
             .trim()
             .replace(/[^a-zA-Z0-9_-]+/g, '-')
             .replace(/^-+|-+$/g, '') || 'Network';
-        const virtualIndex = virtualNodes.length + 1;
-        const virtualLabel = savedVirtual?.label || (labelBase + '-UNMAN_' + virtualIndex);
-        const x = savedVirtual ? Number(savedVirtual.x) : Number(parent.x || 0) + 150;
-        const y = savedVirtual ? Number(savedVirtual.y) : Number(parent.y || 0) + 80;
 
-        virtualNodes.push({
-            id: virtualId,
-            label: virtualLabel,
-            title: 'Virtual switch — ' + (links[0].local_interface || ''),
-            shape: 'box',
-            color: {background: '#dddddd', border: '#777777'},
-            x,
-            y
-        });
+        virtualEdges.length = 0;
+        physicalLinks.length = 0;
+        normalEdges.length = 0;
 
-        virtualEdges.push({
-            id: 'uplink:' + key,
-            from: parentId,
-            to: virtualId,
-            title: links[0].local_interface || '?',
-            color: {
-                color: linkStyle(links[0]).color,
-                highlight: linkStyle(links[0]).color
-            },
-            width: linkStyle(links[0]).width,
-            smooth: false
-        });
+        topology.segments.forEach(segment => {
+            const virtualId = segment.virtual_id;
+            const parent = parseEndpoint(segment.parent);
 
-        children.forEach(childId => {
-            assignedDevices.add(childId);
-            const childConnection = links.find(c =>
-                Number(c.remote_device_id) === childId
-            );
-            const childPort = childConnection
-                ? getPortState(childId, childConnection.remote_interface)
-                : null;
-            const childStyle = childPort
-                ? linkStyle({
-                    local_device_id: childId,
-                    local_interface: childConnection.remote_interface,
+            if (!nodes.get(parent.deviceId)) return;
+
+            desiredVirtualIds.add(virtualId);
+
+            const saved = savedPositions?.[virtualId];
+            const existing = nodes.get(virtualId);
+
+            if (!existing) {
+                let index = 1;
+
+                while (usedLabels.has(labelBase + '-UNMAN_' + index)) {
+                    index++;
+                }
+
+                const label = saved?.label ||
+                    (labelBase + '-UNMAN_' + index);
+
+                usedLabels.add(label);
+
+                const parentPosition = liveNetwork
+                    ? liveNetwork.getPositions([parent.deviceId])[parent.deviceId]
+                    : nodes.get(parent.deviceId);
+
+                nodes.add({
+                    id: virtualId,
+                    label,
+                    title: 'Virtual switch',
+                    shape: 'box',
+                    color: {
+                        background: '#dddddd',
+                        border: '#777777'
+                    },
+                    x: saved ? Number(saved.x) :
+                        Number(parentPosition?.x || 0) + 150,
+                    y: saved ? Number(saved.y) :
+                        Number(parentPosition?.y || 0) + 80
+                });
+            }
+
+            [segment.parent, ...segment.members].forEach(endpoint => {
+                const member = parseEndpoint(endpoint);
+
+                if (!nodes.get(member.deviceId)) return;
+
+                const style = linkStyle({
+                    local_device_id: member.deviceId,
+                    local_interface: member.port,
                     remote_device_id: null,
                     remote_interface: null
-                })
-                : {color: '#94a3b8', width: 3};
+                });
 
-            virtualEdges.push({
-                id: 'downlink:' + key + ':' + childId,
-                from: virtualId,
-                to: childId,
-                color: {
-                    color: childStyle.color,
-                    highlight: childStyle.color
-                },
-                width: childStyle.width,
-                smooth: false
+                const sourceIds = (topology.suppressed || [])
+                    .filter(link =>
+                        link.local_endpoint === endpoint ||
+                        link.remote_endpoint === endpoint
+                    )
+                    .flatMap(link => link.source_ids || []);
+
+                virtualEdges.push({
+                    id: virtualId + ':' + endpoint,
+                    from: member.deviceId,
+                    to: virtualId,
+                    physicalPort: member.port,
+                    sourceIds: [...new Set(sourceIds)],
+                    color: {
+                        color: style.color,
+                        highlight: style.color
+                    },
+                    width: style.width,
+                    smooth: false
+                });
             });
         });
 
-        connections.forEach(c => {
-            const localId = Number(c.local_device_id);
-            const remoteId = Number(c.remote_device_id);
+        nodes.getIds()
+            .filter(id =>
+                typeof id === 'string' &&
+                id.startsWith('virtual:') &&
+                !desiredVirtualIds.has(id)
+            )
+            .forEach(id => nodes.remove(id));
+
+        topology.direct.forEach(link => {
+            const connection = link.connection;
+
+            const from = Number(connection.local_device_id);
+            const to = Number(connection.remote_device_id);
+
+            if (!nodes.get(from) || !nodes.get(to)) return;
+
+            const style = linkStyle(connection);
+
+            const edge = {
+                id: connection.id,
+                from,
+                to,
+                title: (connection.local_interface || '?') + ' ↔ ' +
+                       (connection.remote_interface || '?'),
+                color: {
+                    color: style.color,
+                    highlight: style.color
+                },
+                width: style.width,
+                smooth: false
+            };
+
+            normalEdges.push(edge);
 
             if (
-                (localId === parentId && childSet.has(remoteId)) ||
-                (remoteId === parentId && childSet.has(localId)) ||
-                (childSet.has(localId) && childSet.has(remoteId))
+                findPhysicalPort(from, connection.local_interface) &&
+                findPhysicalPort(to, connection.remote_interface)
             ) {
-                hiddenConnections.add(c.id);
+                physicalLinks.push(edge);
             }
         });
-    });
 
-    nodes.add(virtualNodes);
+        const physicalIds = new Set(
+            physicalLinks.map(edge => edge.id)
+        );
 
-    const normalEdges = connections
-        .filter(c => !hiddenConnections.has(c.id))
-        .map(connection => ({
-            id: connection.id,
-            from: Number(connection.local_device_id),
-            to: Number(connection.remote_device_id),
-            title: (connection.local_interface || '?') + ' ↔ ' +
-                   (connection.remote_interface || '?'),
-            color: {
-                color: linkStyle(connection).color,
-                highlight: linkStyle(connection).color
-            },
-            width: linkStyle(connection).width,
-            smooth: false
-        }));
+        const regularEdges = normalEdges.filter(
+            edge => !physicalIds.has(edge.id)
+        );
+
+        const desiredEdgeIds = new Set(
+            regularEdges.map(edge => edge.id)
+        );
+
+        const obsoleteEdges = edges.getIds().filter(
+            id => !desiredEdgeIds.has(id)
+        );
+
+        if (obsoleteEdges.length) edges.remove(obsoleteEdges);
+        if (regularEdges.length) edges.update(regularEdges);
+
+        if (topology.conflicts.length) {
+            console.warn(
+                'MikroTik: Unresolved physical-port conflicts',
+                topology.conflicts
+            );
+        }
+    }
 
     function findPhysicalPort(deviceId, interfaceName) {
         const drawing = deviceSvgs[deviceId];
@@ -283,29 +334,7 @@ document.addEventListener('DOMContentLoaded', function () {
         }) || null;
     }
 
-    // Temporary diagnostic: show unmatched physical ports.
-    console.table(connections.map(c => ({
-        localDevice: c.local_device_id,
-        localInterface: c.local_interface,
-        localPortFound: !!findPhysicalPort(c.local_device_id, c.local_interface),
-        remoteDevice: c.remote_device_id,
-        remoteInterface: c.remote_interface,
-        remotePortFound: !!findPhysicalPort(c.remote_device_id, c.remote_interface)
-    })).filter(c => !c.localPortFound || !c.remotePortFound));
-
-    // Draw only links whose physical ports are both identified.
-    const physicalLinks = normalEdges.filter(edge => {
-        const connection = connections.find(c => c.id === edge.id);
-        return connection &&
-            findPhysicalPort(connection.local_device_id, connection.local_interface) &&
-            findPhysicalPort(connection.remote_device_id, connection.remote_interface);
-    });
-
-    const physicalLinkIds = new Set(physicalLinks.map(edge => edge.id));
-
-    const edges = new vis.DataSet([
-        ...normalEdges.filter(edge => !physicalLinkIds.has(edge.id))
-    ]);
+    applyResolvedTopology(resolvedTopology, virtualPositions);
 
     const mapOptions = @json($mapOptions);
 
@@ -390,41 +419,19 @@ document.addEventListener('DOMContentLoaded', function () {
             ctx.stroke();
         });
 
-        // Draw virtual-switch links at the real physical ports.
+        // Draw each virtual link at its resolved physical endpoint.
         virtualEdges.forEach(edge => {
-            const fromId = edge.from;
-            const toId = edge.to;
-            const fromVirtual = typeof fromId === 'string' && fromId.startsWith('virtual:');
-            const toVirtual = typeof toId === 'string' && toId.startsWith('virtual:');
+            const positions = network.getPositions([edge.from, edge.to]);
 
-            const virtualId = fromVirtual ? fromId : toId;
-            const key = virtualId.replace(/^virtual:/, '');
-            const links = groupsByPort.get(key) || [];
+            const from = portPosition(edge.from, edge.physicalPort)
+                || positions[edge.from];
 
-            let from = null;
-            let to = null;
-
-            if (toVirtual && links.length) {
-                from = portPosition(fromId, links[0].local_interface);
-            }
-
-            if (fromVirtual) {
-                const connection = links.find(c =>
-                    Number(c.remote_device_id) === Number(toId)
-                );
-                if (connection) {
-                    to = portPosition(toId, connection.remote_interface);
-                }
-            }
-
-            const positions = network.getPositions([fromId, toId]);
-            from = from || positions[fromId];
-            to = to || positions[toId];
+            const to = positions[edge.to];
 
             if (!from || !to) return;
 
-            ctx.strokeStyle = edge.color?.color || '#94a3b8';
-            ctx.lineWidth = edge.width || 3;
+            ctx.strokeStyle = edge.color.color;
+            ctx.lineWidth = edge.width;
             ctx.beginPath();
             ctx.moveTo(from.x, from.y);
             ctx.lineTo(to.x, to.y);
@@ -597,309 +604,22 @@ document.addEventListener('DOMContentLoaded', function () {
                 // Keep SVG metadata current for newly discovered ports.
                 // Existing SVG models are not replaced while the map is open.
 
-                const knownConnections = new Set(
-                    connections.map(c => String(c.id))
-                );
-
-                (data.connections || []).forEach(connection => {
-                    const id = String(connection.id);
-                    if (knownConnections.has(id)) return;
-
-                    const localId = Number(connection.local_device_id);
-                    const remoteId = Number(connection.remote_device_id);
-
-                    if (!nodes.get(localId) || !nodes.get(remoteId)) return;
-
-                    // Existing virtual-switch groups require separate handling.
-                    const localKey =
-                        connection.local_device_id + ':' +
-                        connection.local_interface;
-
-                    // MikroTik_VIRTUAL_LIVE_V1
-                    if (groupsByPort.has(localKey) &&
-                        virtualNodes.some(n => n.id === 'virtual:' + localKey)) {
-                        const virtualId = 'virtual:' + localKey;
-                        const childId = remoteId;
-                        const downlinkId = 'downlink:' + localKey + ':' + childId;
-
-                        connections.push(connection);
-                        knownConnections.add(id);
-                        groupsByPort.get(localKey).push(connection);
-                        hiddenConnections.add(connection.id);
-
-                        if (!virtualEdges.some(e => e.id === downlinkId)) {
-                            const childStyle = linkStyle({
-                                local_device_id: childId,
-                                local_interface: connection.remote_interface,
-                                remote_device_id: null,
-                                remote_interface: null
-                            });
-
-                            virtualEdges.push({
-                                id: downlinkId,
-                                from: virtualId,
-                                to: childId,
-                                color: {
-                                    color: childStyle.color,
-                                    highlight: childStyle.color
-                                },
-                                width: childStyle.width,
-                                smooth: false
-                            });
-
-                            console.info('MikroTik: New virtual-switch downlink:', downlinkId);
-                        }
-
-                        return;
-                    }
-
-                    const style = linkStyle(connection);
-                    const edge = {
-                        id: connection.id,
-                        from: localId,
-                        to: remoteId,
-                        title: (connection.local_interface || '?') + ' ↔ ' +
-                               (connection.remote_interface || '?'),
-                        color: {
-                            color: style.color,
-                            highlight: style.color
-                        },
-                        width: style.width,
-                        smooth: false
-                    };
-
-                    connections.push(connection);
-                    knownConnections.add(id);
-                    normalEdges.push(edge);
-
-                    if (!groupsByPort.has(localKey)) {
-                        groupsByPort.set(localKey, []);
-                    }
-                    groupsByPort.get(localKey).push(connection);
-
-                    const physical =
-                        findPhysicalPort(localId, connection.local_interface) &&
-                        findPhysicalPort(remoteId, connection.remote_interface);
-
-                    if (physical) {
-                        physicalLinks.push(edge);
-                    } else {
-                        edges.add(edge);
-                    }
-
-                    console.info('MikroTik: New LLDP link:', connection.id);
-                });
-
-
-                // MikroTik_AUTO_VIRTUAL_CREATE_V1
-                // Detect new unmanaged switches using the original LLDP rules.
-                const liveCandidates = [...groupsByPort.entries()]
-                    .filter(([key, links]) =>
-                        new Set(links.map(c => Number(c.remote_device_id))).size >= 3
-                    )
-                    .sort((a, b) => b[1].length - a[1].length);
-
-                liveCandidates.forEach(([key, links]) => {
-                    const virtualId = 'virtual:' + key;
-                    if (nodes.get(virtualId)) return;
-
-                    const parentId = Number(links[0].local_device_id);
-                    const children = [...new Set(
-                        links.map(c => Number(c.remote_device_id))
-                    )].filter(id =>
-                        id !== parentId &&
-                        !assignedDevices.has(id) &&
-                        !!nodes.get(id)
-                    );
-
-                    if (children.length < 3) return;
-
-                    const childSet = new Set(children);
-                    const mutualLinks = connections.filter(c =>
-                        childSet.has(Number(c.local_device_id)) &&
-                        childSet.has(Number(c.remote_device_id))
-                    );
-
-                    if (mutualLinks.length < 2) return;
-
-                    const parent = nodes.get(parentId);
-                    if (!parent) return;
-
-                    const saved = virtualPositions[virtualId];
-                    const labelBase = String(groupName || 'Network')
-                        .trim()
-                        .replace(/[^a-zA-Z0-9_-]+/g, '-')
-                        .replace(/^-+|-+$/g, '') || 'Network';
-
-                    const label = saved?.label ||
-                        (labelBase + '-UNMAN_' + (virtualNodes.length + 1));
-
-                    const parentPosition =
-                        network.getPositions([parentId])[parentId] ||
-                        {x: 0, y: 0};
-
-                    const virtualNode = {
-                        id: virtualId,
-                        label,
-                        title: 'Virtual switch — ' +
-                               (links[0].local_interface || ''),
-                        shape: 'box',
-                        color: {
-                            background: '#dddddd',
-                            border: '#777777'
-                        },
-                        x: saved ? Number(saved.x) : parentPosition.x + 150,
-                        y: saved ? Number(saved.y) : parentPosition.y + 80
-                    };
-
-                    nodes.add(virtualNode);
-                    virtualNodes.push(virtualNode);
-
-                    const uplinkStyle = linkStyle(links[0]);
-
-                    virtualEdges.push({
-                        id: 'uplink:' + key,
-                        from: parentId,
-                        to: virtualId,
-                        title: links[0].local_interface || '?',
-                        color: {
-                            color: uplinkStyle.color,
-                            highlight: uplinkStyle.color
-                        },
-                        width: uplinkStyle.width,
-                        smooth: false
-                    });
-
-                    children.forEach(childId => {
-                        assignedDevices.add(childId);
-
-                        const childConnection = links.find(c =>
-                            Number(c.remote_device_id) === childId
-                        );
-
-                        const childStyle = linkStyle({
-                            local_device_id: childId,
-                            local_interface: childConnection.remote_interface,
-                            remote_device_id: null,
-                            remote_interface: null
-                        });
-
-                        virtualEdges.push({
-                            id: 'downlink:' + key + ':' + childId,
-                            from: virtualId,
-                            to: childId,
-                            color: {
-                                color: childStyle.color,
-                                highlight: childStyle.color
-                            },
-                            width: childStyle.width,
-                            smooth: false
-                        });
-                    });
-
-                    const removedIds = [];
-
-                    connections.forEach(c => {
-                        const localId = Number(c.local_device_id);
-                        const remoteId = Number(c.remote_device_id);
-
-                        if (
-                            (localId === parentId && childSet.has(remoteId)) ||
-                            (remoteId === parentId && childSet.has(localId)) ||
-                            (childSet.has(localId) && childSet.has(remoteId))
-                        ) {
-                            hiddenConnections.add(c.id);
-                            removedIds.push(c.id);
-                        }
-                    });
-
-                    const removedKeys = new Set(removedIds.map(String));
-
-                    for (let i = normalEdges.length - 1; i >= 0; i--) {
-                        if (removedKeys.has(String(normalEdges[i].id))) {
-                            normalEdges.splice(i, 1);
-                        }
-                    }
-
-                    for (let i = physicalLinks.length - 1; i >= 0; i--) {
-                        if (removedKeys.has(String(physicalLinks[i].id))) {
-                            physicalLinks.splice(i, 1);
-                        }
-                    }
-
-                    removedIds.forEach(id => {
-                        if (edges.get(id)) edges.remove(id);
-                    });
-
-                    console.info(
-                        'MikroTik: Auto-created virtual switch:',
-                        virtualId, label
-                    );
-                });
-
-                updateLiveDeviceStatuses(data.devices);
-
-                // Refresh regular vis-network edges.
-                const updates = [];
-
-                normalEdges.forEach(edge => {
-                    const connection = connections.find(c => c.id === edge.id);
-                    if (!connection) return;
-
-                    const style = linkStyle(connection);
-
-                    edge.color = {
-                        color: style.color,
-                        highlight: style.color
-                    };
-                    edge.width = style.width;
-
-                    if (edges.get(edge.id)) {
-                        updates.push({
-                            id: edge.id,
-                            color: edge.color,
-                            width: edge.width
-                        });
-                    }
-                });
-
-                if (updates.length) {
-                    edges.update(updates);
+                if (!Array.isArray(data.connections) ||
+                    !data.resolvedTopology) {
+                    throw new Error('Missing resolved topology data');
                 }
 
-                // Refresh virtual-switch link colors.
-                virtualEdges.forEach(edge => {
-                    let connection = null;
+                connections.splice(
+                    0, connections.length, ...data.connections
+                );
 
-                    if (String(edge.id).startsWith('uplink:')) {
-                        const key = String(edge.id).slice(7);
-                        connection = (groupsByPort.get(key) || [])[0];
-                    } else if (String(edge.id).startsWith('downlink:')) {
-                        const key = String(edge.from).replace(/^virtual:/, '');
-                        const childId = Number(edge.to);
+                applyResolvedTopology(
+                    data.resolvedTopology,
+                    data.virtualPositions || virtualPositions,
+                    network
+                );
 
-                        const original = (groupsByPort.get(key) || [])
-                            .find(c => Number(c.remote_device_id) === childId);
-
-                        if (original) {
-                            connection = {
-                                local_device_id: childId,
-                                local_interface: original.remote_interface,
-                                remote_device_id: null,
-                                remote_interface: null
-                            };
-                        }
-                    }
-
-                    if (!connection) return;
-
-                    const style = linkStyle(connection);
-                    edge.color = {
-                        color: style.color,
-                        highlight: style.color
-                    };
-                    edge.width = style.width;
-                });
+                updateLiveDeviceStatuses(data.devices);
 
                 // Redraw physical links and animated port indicators.
                 network.redraw();
@@ -1034,48 +754,22 @@ document.addEventListener('DOMContentLoaded', function () {
             }
         });
 
-        // Detect manually drawn virtual-switch links.
+        // Detect resolved virtual-switch links.
         if (!selected) {
             virtualEdges.forEach(edge => {
-                const fromId = edge.from;
-                const toId = edge.to;
-                const fromVirtual = typeof fromId === 'string' &&
-                    fromId.startsWith('virtual:');
-                const toVirtual = typeof toId === 'string' &&
-                    toId.startsWith('virtual:');
+                const positions = network.getPositions([edge.from, edge.to]);
 
-                const virtualId = fromVirtual ? fromId : toId;
-                const key = virtualId.replace(/^virtual:/, '');
-                const links = groupsByPort.get(key) || [];
+                const a = portPosition(edge.from, edge.physicalPort)
+                    || positions[edge.from];
 
-                let a = null;
-                let b = null;
-                let candidates = [];
-
-                if (toVirtual && links.length) {
-                    a = portPosition(fromId, links[0].local_interface);
-                    // Uplink represents all LLDP neighbors on this port.
-                    candidates = links;
-                }
-
-                if (fromVirtual) {
-                    candidates = links.filter(c =>
-                        Number(c.remote_device_id) === Number(toId)
-                    );
-                    if (candidates.length === 1) {
-                        b = portPosition(toId, candidates[0].remote_interface);
-                    }
-                }
-
-                const positions = network.getPositions([fromId, toId]);
-                a = a || positions[fromId];
-                b = b || positions[toId];
+                const b = positions[edge.to];
 
                 if (!a || !b) return;
 
                 const dx = b.x - a.x;
                 const dy = b.y - a.y;
                 const lengthSquared = dx * dx + dy * dy;
+
                 if (!lengthSquared) return;
 
                 const t = Math.max(0, Math.min(1,
@@ -1090,8 +784,9 @@ document.addEventListener('DOMContentLoaded', function () {
 
                 if (distance < closest) {
                     closest = distance;
-                    // Never select an arbitrary LLDP record.
-                    selected = candidates.length === 1 ? candidates[0] : null;
+
+                    // Never delete an arbitrary LLDP observation.
+                    selected = null;
                 }
             });
         }
@@ -1150,7 +845,7 @@ document.addEventListener('DOMContentLoaded', function () {
             </table>
             <div style="display:flex;justify-content:flex-end;gap:10px">
               <button type="button" data-action="close" style="background:#475569;color:white;border:0;border-radius:6px;padding:10px 18px">Close</button>
-              <button type="button" data-action="delete" style="background:#dc2626;color:white;border:0;border-radius:6px;padding:10px 18px">Delete Link</button>
+              <button type="button" data-action="delete" style="background:#dc2626;color:white;border:0;border-radius:6px;padding:10px 18px">Hide Link</button>
             </div>
           </div>`;
 
@@ -1177,7 +872,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
         overlay.remove();
         if (!selected) return;
-        if (!confirm('Are you sure you want to permanently delete this link?')) return;
+        if (!confirm('Hide this physical link from the current device group?')) return;
 
         try {
             const response = await fetch(
@@ -1203,7 +898,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
             window.location.reload();
         } catch (error) {
-            alert('Error deleting link: ' + error.message);
+            alert('Error hiding link: ' + error.message);
         }
     });
 
