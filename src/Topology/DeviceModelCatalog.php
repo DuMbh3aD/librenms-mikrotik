@@ -9,7 +9,7 @@ class DeviceModelCatalog
     public function normalizeModel(string $hardware): string
     {
         return trim(preg_replace(
-            '/\s+\d+\.\d+(?:\.\d+)?\s*\([^)]*\)\s*$/',
+            '/\s+\d+\.\d+(?:\.\d+)?(?:\s*\([^)]*\))?\s*$/',
             '',
             $hardware
         ));
